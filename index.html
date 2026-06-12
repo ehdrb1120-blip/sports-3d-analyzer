@@ -246,6 +246,19 @@ const stages = { upload:$('stage-upload'), select:$('stage-select'), progress:$(
 function showStage(name){ for(const k in stages) stages[k].style.display = (k===name? 'block':'none'); }
 function showErr(msg){ const e=$('err'); e.innerHTML='⚠️ '+msg; e.style.display='block'; }
 function hideErr(){ $('err').style.display='none'; }
+// 진행 중 예기치 않은 오류가 나면 멈춘 화면 대신 메시지를 표시
+window.addEventListener('unhandledrejection', e => {
+  if (stages.progress.style.display === 'block') {
+    showStage('upload');
+    showErr('예기치 않은 오류: ' + (e.reason?.message || e.reason || '알 수 없음'));
+  }
+});
+window.addEventListener('error', e => {
+  if (stages.progress.style.display === 'block') {
+    showStage('upload');
+    showErr('예기치 않은 오류: ' + (e.message || '알 수 없음'));
+  }
+});
 const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
 const mid=(a,b)=>({x:(a.x+b.x)/2,y:(a.y+b.y)/2,z:(a.z+b.z)/2});
 
@@ -309,27 +322,60 @@ function tryLoadVideo(blob){
     const to = setTimeout(()=>rej(new Error('timeout')), 12000);
     video.onloadedmetadata = () => { clearTimeout(to); res(); };
     video.onerror = () => { clearTimeout(to); rej(new Error('decode')); };
+    video.preload = 'auto';
     video.src = URL.createObjectURL(blob);
+    video.load();
   });
 }
-async function seekTo(t){
-  return new Promise(res => { video.onseeked = res; video.currentTime = t; });
+function once(el, evs, timeoutMs){
+  return new Promise(res => {
+    const hs = {};
+    const to = timeoutMs ? setTimeout(() => { cleanup(); res('timeout'); }, timeoutMs) : null;
+    function cleanup(){ if(to) clearTimeout(to); for(const e of evs) el.removeEventListener(e, hs[e]); }
+    for(const e of evs){ hs[e] = () => { cleanup(); res(e); }; el.addEventListener(e, hs[e]); }
+  });
+}
+async function seekTo(t, timeoutMs=5000){
+  // 모바일에서 'seeked'가 안 오면 영원히 멈추는 것을 방지 (타임아웃 필수)
+  if (Math.abs(video.currentTime - t) < 0.01 && video.readyState >= 2) return true;
+  const p = once(video, ['seeked'], timeoutMs);
+  video.currentTime = t;
+  return (await p) === 'seeked';
+}
+async function warmUp(){
+  // iOS 사파리 등은 play()로 디코더를 깨우기 전까지 seek/프레임 그리기가 동작하지 않음
+  try { await video.play(); await new Promise(r=>setTimeout(r,250)); video.pause(); } catch {}
+}
+function grabFrameSum(){
+  try{
+    const c=document.createElement('canvas'); c.width=64; c.height=36;
+    const cc=c.getContext('2d');
+    cc.drawImage(video,0,0,64,36);
+    const d=cc.getImageData(0,0,64,36).data;
+    let sum=0; for(let i=0;i<d.length;i+=40) sum+=d[i]+d[i+1]+d[i+2];
+    return sum;
+  }catch{ return -1; }
 }
 async function frameDecodes(){
   // 메타데이터는 읽혀도 디코딩이 안 되는 경우(HEVC 미지원 등) 탐지
   try{
-    await seekTo(Math.min(0.3, video.duration/2));
-    if (video.error) return false;
-    const c = document.createElement('canvas'); c.width=64; c.height=36;
-    c.getContext('2d').drawImage(video,0,0,64,36);
-    const d = c.getContext('2d').getImageData(0,0,64,36).data;
-    let sum=0; for(let i=0;i<d.length;i+=40) sum+=d[i]+d[i+1]+d[i+2];
-    return sum>0; // 전부 새까만 프레임이면 디코딩 실패로 간주
+    await warmUp();
+    const t = Math.min(0.3, video.duration/2);
+    // 모바일은 첫 seek 직후 프레임이 늦게 준비되는 경우가 있어 3회까지 재시도
+    for(let k=0;k<3;k++){
+      const ok = await seekTo(t + k*0.1, 4000);
+      if (video.error) return false;
+      if (ok && grabFrameSum() > 0) return true;
+      await new Promise(r=>setTimeout(r,400));
+      if (grabFrameSum() > 0) return true;
+    }
+    return false;
   }catch{ return false; }
 }
 async function transcode(file){
   $('prog-title').textContent = '영상 자동 변환 중… (비호환 코덱 감지)';
-  $('prog-text').textContent = '변환 도구 로딩 중 — 영상 길이에 따라 1~5분 걸릴 수 있습니다.';
+  $('prog-text').textContent = '변환 도구 다운로드 중 (약 30MB, 최초 1회) — 이후 영상 길이에 따라 1~5분 걸릴 수 있습니다.';
+  $('prog-fill').style.width = '20%';
   const [{ FFmpeg }, util] = await Promise.all([
     import('https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/esm/index.js'),
     import('https://cdn.jsdelivr.net/npm/@ffmpeg/util@0.12.1/dist/esm/index.js')
@@ -356,9 +402,15 @@ async function transcode(file){
 async function loadAnyVideo(file){
   showStage('progress');
   $('prog-title').textContent = '영상 확인 중…';
+  $('prog-text').textContent = '영상 정보를 읽는 중입니다…';
   $('prog-fill').style.width = '5%';
   let ok = false;
-  try { await tryLoadVideo(file); ok = video.videoWidth>0 && await frameDecodes(); } catch { ok = false; }
+  try {
+    await tryLoadVideo(file);
+    $('prog-text').textContent = '프레임 디코딩 확인 중…';
+    $('prog-fill').style.width = '15%';
+    ok = video.videoWidth>0 && await frameDecodes();
+  } catch { ok = false; }
   if (!ok) {
     if (file.size > 400*1024*1024) throw new Error('이 영상은 브라우저가 재생하지 못하는 코덱이고, 400MB가 넘어 자동 변환도 어렵습니다. 더 짧게 잘라서 올려주세요.');
     const blob = await transcode(file);
@@ -554,7 +606,7 @@ async function runAnalysis(){
 
     for(let i=0;i<total;i++){
       const t=i*dt;
-      await seekTo(t);
+      if(!(await seekTo(t, 4000))) continue; // seek 실패 프레임은 건너뜀 (멈춤 방지)
       // 이동 예측 + 크롭
       const ecx=clamp(cx+(cx-pcx)*0.8, 0, W), ecy=clamp(cy+(cy-pcy)*0.8, 0, H);
       const s=clamp(size,200,md);

@@ -1,4 +1,4 @@
-const CACHE = 's3d-v1';
+const CACHE = 's3d-v2';
 const CORE = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
 const CDN_HOSTS = ['cdn.jsdelivr.net', 'storage.googleapis.com'];
 

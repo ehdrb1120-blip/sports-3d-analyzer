@@ -152,7 +152,7 @@
       <div class="selhint" id="selhint">
         초록 박스 = 자동 인식된 선수입니다. 박스를 탭하면 선택됩니다.<br>
         <b>멀리 있어 박스가 없는 선수는 선수 몸을 직접 탭</b>하세요 — 그 지점을 확대해서 AI가 다시 찾습니다.<br>
-        선수가 잘 보이는 장면으로 슬라이더를 옮긴 뒤 선택하면 더 정확합니다.
+        선수가 잘 보이는 장면으로 슬라이더를 옮긴 뒤 선택하면 더 정확합니다. <b>분석은 선택한 장면부터 시작</b>됩니다.
       </div>
     </div>
   </div>
@@ -586,6 +586,51 @@ async function cropDetectAt(x,y){
 /* ───────── 분석 (선택 선수 크롭 추적) ───────── */
 $('btn-go').onclick = () => runAnalysis();
 
+/* ── 추적 보조: 카메라 이동 추정 + 유니폼 색 매칭 ── */
+function toGray(d){
+  const g=new Uint8Array(d.length/4);
+  for(let i=0,j=0;i<d.length;i+=4,j++) g[j]=(d[i]*3+d[i+1]*6+d[i+2])/10|0;
+  return g;
+}
+// 이전/현재 저해상도 프레임의 배경을 비교해 화면(카메라) 이동량을 찾는다. 선수 주변은 제외.
+function estShift(prev,cur,W,H,px,py,ps){
+  const R=12, m=R+1, half=Math.max(4,ps*0.6);
+  let bx=0,by=0,bestSad=Infinity;
+  for(let dy=-R;dy<=R;dy++){
+    for(let dx=-R;dx<=R;dx++){
+      let sad=0,n=0;
+      for(let y=m;y<H-m;y+=2){
+        const inY=Math.abs(y-py)<half;
+        const rowC=(y+dy)*W, rowP=y*W;
+        for(let x=m;x<W-m;x+=2){
+          if(inY&&Math.abs(x-px)<half) continue;
+          sad+=Math.abs(cur[rowC+x+dx]-prev[rowP+x]); n++;
+        }
+      }
+      if(n<150) return [0,0]; // 배경이 너무 적으면(클로즈업 영상) 보정 생략
+      sad/=n;
+      if(sad<bestSad){bestSad=sad;bx=dx;by=dy;}
+    }
+  }
+  return [bx,by];
+}
+// 어깨~골반 영역 색 히스토그램 (유니폼 색 지문)
+function torsoHist(ctx,nlm){
+  const xs=[11,12,23,24].map(i=>nlm[i].x*512), ys=[11,12,23,24].map(i=>nlm[i].y*512);
+  let x0=Math.min(...xs),x1=Math.max(...xs),y0=Math.min(...ys),y1=Math.max(...ys);
+  const w=x1-x0,h=y1-y0;
+  x0=clamp(x0+w*0.18,0,509); x1=clamp(x1-w*0.18,x0+2,512);
+  y0=clamp(y0+h*0.12,0,509); y1=clamp(y1-h*0.12,y0+2,512);
+  const img=ctx.getImageData(x0|0,y0|0,Math.max(2,(x1-x0)|0),Math.max(2,(y1-y0)|0)).data;
+  const hist=new Float32Array(27); let n=0;
+  for(let p=0;p<img.length;p+=16){
+    hist[(img[p]/86|0)*9+(img[p+1]/86|0)*3+(img[p+2]/86|0)]++; n++;
+  }
+  if(n) for(let j=0;j<27;j++) hist[j]/=n;
+  return hist;
+}
+const histSim=(a,b)=>{let s=0;for(let j=0;j<27;j++)s+=Math.sqrt(a[j]*b[j]);return s;};
+
 async function runAnalysis(){
   showStage('progress'); hideErr();
   $('prog-title').textContent = '선택한 선수의 3D 모션 추출 중…';
@@ -593,51 +638,87 @@ async function runAnalysis(){
   try{
     const lm = await getPoseVideo();
     const W=video.videoWidth, H=video.videoHeight, md=Math.min(W,H);
-    const dur = Math.min(video.duration, 90);
+    // 선수를 선택한 장면부터 추적 시작 (선택 시점과 t=0 사이에 선수가 이동했을 수 있으므로)
+    const t0 = Math.min(selT, Math.max(0, video.duration-2));
+    const dur = Math.min(video.duration - t0, 90);
     const fps = 12, dt = 1/fps;
     const total = Math.floor(dur/dt);
     frames = [];
 
     const proc=document.createElement('canvas'); proc.width=proc.height=512;
-    const pctx=proc.getContext('2d');
-    let cx=target.cx, cy=target.cy, pcx=cx, pcy=cy;
-    let size=clamp(target.hpx*2.4, 200, md);
-    let lost=0;
+    const pctx=proc.getContext('2d',{willReadFrequently:true});
+    // 카메라 이동 추정용 저해상도 프레임
+    const SW=96, SH=54;
+    const motCv=document.createElement('canvas'); motCv.width=SW; motCv.height=SH;
+    const mctx=motCv.getContext('2d',{willReadFrequently:true});
+    let prevGray=null, camCumX=0, camCumY=0;
+
+    let cx=target.cx, cy=target.cy, vx=0, vy=0;
+    let hgt=target.hpx;                       // 추적 중인 선수의 화면상 키(px)
+    let size=clamp(hgt*2.4, 200, md);
+    let lost=0, tmplHist=null;
 
     for(let i=0;i<total;i++){
-      const t=i*dt;
+      const t=t0+i*dt;
       if(!(await seekTo(t, 4000))) continue; // seek 실패 프레임은 건너뜀 (멈춤 방지)
-      // 이동 예측 + 크롭
-      const ecx=clamp(cx+(cx-pcx)*0.8, 0, W), ecy=clamp(cy+(cy-pcy)*0.8, 0, H);
+
+      // 1) 카메라(화면) 이동량 추정 → 예측 위치 보정
+      mctx.drawImage(video,0,0,SW,SH);
+      const gray=toGray(mctx.getImageData(0,0,SW,SH).data);
+      let sdx=0, sdy=0;
+      if(prevGray){
+        const [mx,my]=estShift(prevGray,gray,SW,SH, cx/W*SW, cy/H*SH, size/W*SW);
+        sdx=mx*W/SW; sdy=my*H/SH;
+      }
+      prevGray=gray;
+      camCumX+=sdx; camCumY+=sdy;
+      cx=clamp(cx+sdx,0,W); cy=clamp(cy+sdy,0,H);
+
+      // 2) 예측 위치(보정된 위치 + 선수 자체 속도) 중심으로 크롭
+      const ecx=clamp(cx+vx*0.8,0,W), ecy=clamp(cy+vy*0.8,0,H);
       const s=clamp(size,200,md);
       const sx=clamp(ecx-s/2,0,W-s), sy=clamp(ecy-s/2,0,H-s);
       pctx.drawImage(video, sx,sy,s,s, 0,0,512,512);
       const res=lm.detectForVideo(proc, tsBase+Math.round(t*1000));
-      // 크롭 중심(=예측 위치)에 가장 가까운 포즈 선택
-      let bi=-1,bd=1e9;
+
+      // 3) 후보 평가: 거리(선수 키 단위) + 크기 비율 + 유니폼 색 일치
+      let best=null, bestScore=1e9;
       (res.landmarks||[]).forEach((nlm,k)=>{
-        const h=mid(nlm[23],nlm[24]);
-        const d=Math.hypot(h.x-0.5,h.y-0.5);
-        if(d<bd){bd=d;bi=k;}
-      });
-      if(bi>=0 && bd<0.45){
-        const nlm=res.landmarks[bi];
-        const mapped=nlm.map(p=>({x:(sx+p.x*s)/W, y:(sy+p.y*s)/H, z:p.z, visibility:p.visibility}));
-        frames.push({t, world:res.worldLandmarks[bi], norm:mapped});
-        const hp=mid(mapped[23],mapped[24]);
-        pcx=cx; pcy=cy; cx=hp.x*W; cy=hp.y*H;
+        const hp=mid(nlm[23],nlm[24]);
+        const fx=sx+hp.x*s, fy=sy+hp.y*s;
         let mnY=1e9,mxY=-1e9;
-        for(const p of mapped){ mnY=Math.min(mnY,p.y); mxY=Math.max(mxY,p.y); }
-        size=clamp((mxY-mnY)*H*2.4, 200, md);
+        for(const p of nlm){ mnY=Math.min(mnY,p.y); mxY=Math.max(mxY,p.y); }
+        const ch=(mxY-mnY)*s;                 // 후보의 화면상 키(px)
+        const sizeR=ch/Math.max(hgt,1);
+        if(sizeR<0.5||sizeR>2.0) return;      // 크기가 너무 다르면 다른 선수
+        const d=Math.hypot(fx-ecx,fy-ecy)/Math.max(hgt,40); // 키 단위 거리
+        const maxD=lost? Math.min(1.6+lost*0.15, 3.0) : 0.9;
+        if(d>maxD) return;
+        const hist=torsoHist(pctx,nlm);
+        const csim=tmplHist? histSim(tmplHist,hist) : 1;
+        if(tmplHist && csim<0.45 && d>0.6) return; // 색이 크게 다르고 위치도 애매하면 제외
+        const score=d + (1-csim)*2.2 + Math.abs(Math.log(sizeR));
+        if(score<bestScore){ bestScore=score; best={nlm,k,fx,fy,ch,hist,csim}; }
+      });
+
+      if(best){
+        const nlm=best.nlm;
+        const mapped=nlm.map(p=>({x:(sx+p.x*s)/W, y:(sy+p.y*s)/H, z:p.z, visibility:p.visibility}));
+        frames.push({t, world:res.worldLandmarks[best.k], norm:mapped, camX:camCumX, camY:camCumY});
+        vx=best.fx-cx; vy=best.fy-cy;
+        cx=best.fx; cy=best.fy;
+        hgt=hgt*0.8+best.ch*0.2;
+        size=clamp(hgt*2.4, 200, md);
+        if(!tmplHist) tmplHist=best.hist;
+        else if(best.csim>0.7) tmplHist=tmplHist.map((v,j)=>v*0.92+best.hist[j]*0.08);
         lost=0;
       } else {
-        lost++;
-        size=Math.min(size*1.5, md); // 놓치면 점점 넓게 탐색
-        pcx=cx; pcy=cy;
+        lost++; vx*=0.6; vy*=0.6;
+        size=Math.min(size*1.35, md); // 놓치면 점점 넓게 탐색 (단, 같은 선수 조건은 유지)
       }
       if(i%3===0){
         $('prog-fill').style.width=(i/total*100).toFixed(1)+'%';
-        $('prog-text').textContent=`${t.toFixed(1)}s / ${dur.toFixed(1)}s · 추적 성공 ${frames.length}프레임${lost>3?' · 선수 재탐색 중…':''}`;
+        $('prog-text').textContent=`${(t-t0).toFixed(1)}s / ${dur.toFixed(1)}s · 추적 성공 ${frames.length}프레임${lost>3?' · 선수 재탐색 중…':''}`;
       }
     }
     $('prog-fill').style.width='100%';
@@ -646,7 +727,7 @@ async function runAnalysis(){
     if(frames.length < fps*1.5){
       throw new Error(`선수를 추적한 프레임이 ${frames.length}개뿐입니다. 선수가 가려지지 않고 잘 보이는 장면에서 다시 선택해 주세요.`);
     }
-    tsBase += Math.round(dur*1000)+1000;
+    tsBase += Math.round((t0+dur)*1000)+1000;
 
     metrics = computeMetrics(frames, (+$('height').value||175)/100);
     buildResultUI();
@@ -696,8 +777,9 @@ function computeMetrics(frames, heightM){
     const mlen=Math.hypot(v.x,v.y,v.z)||1;
     lean.push(Math.acos(Math.min(1,Math.max(-1,-v.y/mlen)))*180/Math.PI);
     const hn=mid(n[L.LHIP],n[L.RHIP]);
-    hipXpx.push(hn.x*W); hipYpx.push(hn.y*H);
-    ankYn.push(Math.max(n[L.LANK].y,n[L.RANK].y));
+    // 카메라 이동량(camX/camY)을 빼서 실제 선수 이동만 측정
+    hipXpx.push(hn.x*W-(f.camX||0)); hipYpx.push(hn.y*H-(f.camY||0));
+    ankYn.push(Math.max(n[L.LANK].y,n[L.RANK].y)-(f.camY||0)/H);
   }
   for(let i=0;i<N;i++){
     if(i===0){speed.push(0);continue;}
@@ -905,8 +987,9 @@ function init3D(){
   const m=metrics;
   for(let i=0;i<frames.length;i++){
     if(i>0){
-      const dx=(mid(frames[i].norm[L.LHIP],frames[i].norm[L.RHIP]).x-mid(frames[i-1].norm[L.LHIP],frames[i-1].norm[L.RHIP]).x);
-      cx2+=dx*video.videoWidth*m.mPerPx;
+      const xa=mid(frames[i].norm[L.LHIP],frames[i].norm[L.RHIP]).x*video.videoWidth-(frames[i].camX||0);
+      const xb=mid(frames[i-1].norm[L.LHIP],frames[i-1].norm[L.RHIP]).x*video.videoWidth-(frames[i-1].camX||0);
+      cx2+=(xa-xb)*m.mPerPx;
     }
     trailPts.push(cx2);
   }
